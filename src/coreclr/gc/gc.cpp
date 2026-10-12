@@ -49335,13 +49335,14 @@ HRESULT GCHeap::Initialize()
         else
         {
 #ifdef TARGET_SHARPOS
-            // SharpOS unikernel: no MMU-backed reserve/commit split — every
-            // reserved byte costs real RAM. Cap the regions table at 64 MiB
-            // (vs upstream 4-256 GiB) so EE init doesn't try to grab the
-            // whole kernel heap. Need at least min_regions_per_heap × 1 MiB
-            // ≈ 19 MiB; 64 MiB gives ~45 regions of headroom for early GC.
-            // Limits managed heap upper bound; fine for boot smoke + Phase
-            // 6.1.b empirical advance.
+            // SharpOS unikernel: fallback when the host sets neither
+            // GCRegionRange nor GCHeapHardLimit (the kernel host,
+            // CoreClrProbe, sets both, so this is not reached there).
+            // Reserve costs only VA (SharpOSHost_VMReserve); RAM is taken
+            // on commit. Cap the regions table at 64 MiB (vs upstream
+            // 4-256 GiB). Need at
+            // least min_regions_per_heap × 1 MiB ≈ 19 MiB; 64 MiB gives
+            // ~45 regions of headroom.
             gc_heap::regions_range = (size_t)64 * 1024 * 1024;
 #else
             gc_heap::regions_range =

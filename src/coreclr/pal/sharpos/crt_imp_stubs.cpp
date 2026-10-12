@@ -353,10 +353,10 @@ CRT_STUB(SignalObjectAndWait)
 // SleepConditionVariableSRW — real impl below
 // TerminateProcess — real impl below (no-op; would otherwise tear kernel down)
 CRT_STUB(UnhandledExceptionFilter)
-// UnmapViewOfFile — real impl below (no-op; GC reclaims when handle dropped)
-// VirtualAlloc — real impl below (routed to SharpOSHost_HeapAlloc for kernel)
+// UnmapViewOfFile — real impl below (no-op; the buffer lives in NativeArena)
+// VirtualAlloc — real impl below (SharpOSHost_VMReserve/VMCommit, AllocExecutable)
 CRT_STUB(VirtualAllocExNuma)
-// VirtualFree — real impl below (no-op; SharpOS GC reclaims)
+// VirtualFree — real impl below (SharpOSHost_VMDecommit/VMRelease)
 // VirtualProtect — real impl below (no-op; SharpOS doesn't enforce page-level W^X)
 // VirtualQuery — real impl below (returns plausible MEMORY_BASIC_INFORMATION)
 CRT_STUB(VirtualUnlock)
@@ -901,7 +901,7 @@ CRT_REAL(GetThreadIOPendingFlag);
 // gs base is set up by CoreClrProbe.SetupTebFacade (boot thread) and
 // CoreClrTeb.Allocate (per-hosted-thread) BEFORE any CRT call enters
 // from CoreCLR, so the gs:[0x68] access is safe at all of them.
-// Initial value is 0 -- GcHeap.AllocateRaw zeroes the TEB box.
+// Initial value is 0 -- NativeArena.Allocate zeroes the TEB box.
 struct LastErrorRef {
     operator uint32_t() const { return sharpos_gs_read_lasterr(); }
     LastErrorRef& operator=(uint32_t v) {
@@ -1056,7 +1056,7 @@ static void diag_format(const char* fmt, void* va) {
 // internals. We share the `diag_format` format vocabulary (see above)
 // but write to the caller's buffer. Without a real impl here the CRT
 // "Undefined resource string ID:0x?" cascade hides every diagnostic
-// string CoreCLR tries to emit — see docs/pal-minimal-audit.md.
+// string CoreCLR tries to emit.
 //
 // Supports: %d %i %u %x %X %p %s %S %c %% + l/ll/I64/z/t/j length
 //           prefixes; skips numeric width/precision (cosmetic). Stays
@@ -1830,7 +1830,7 @@ CRT_REAL(SetThreadStackGuarantee);
 
 // CreateFileMappingW — wrap our FileState handle as a mapping handle.
 // CoreCLR uses CreateFileMapping(hFile, ...) + MapViewOfFile к load PE
-// images. We already slurped the file into GcHeap buffer at FileOpen,
+// images. We already slurped the file into a NativeArena buffer at FileOpen,
 // so the "mapping" passes through the same FileState handle.
 extern "C" void* CreateFileMappingW(void* hFile,
                                     void* /*lpFileMappingAttributes*/,
@@ -1895,8 +1895,8 @@ CRT_REAL(MapViewOfFileEx);
 
 extern "C" int UnmapViewOfFile(const void* /*lpBaseAddress*/) {
     TRACE_REAL(UnmapViewOfFile);
-    // No-op: GC reclaims FileState and its buffer when the handle drops
-    // out of liveness. Real Windows would release the VA mapping here.
+    // No-op: FileState and its buffer live in NativeArena, which never
+    // frees. Real Windows would release the VA mapping here.
     g_LastError = 0;
     return 1;
 }
@@ -2358,7 +2358,7 @@ CRT_REAL(GetFullPathNameW);
 // --- File I/O ---
 //
 // Pipeline: CreateFileW → SharpOSHost_FileOpen (C#) → Platform.TryReadFile →
-//           UEFI SimpleFileSystem. Whole file slurped into GcHeap buffer at
+//           UEFI SimpleFileSystem. Whole file slurped into NativeArena buffer at
 //           open time; subsequent ReadFile/SetFilePointer operate on the
 //           in-memory copy. Write/create not supported.
 #define HANDLE_INVALID  ((void*)(intptr_t)-1)
@@ -3356,19 +3356,24 @@ CRT_REAL(GetSystemTimes);
 
 // --- Virtual memory ---
 //
-// SharpOS unikernel: no W^X enforcement, no demand-paging, single AS. All
-// kernel memory is RWX from page-table standpoint (NX disabled in EFI paging
-// inherited at boot). MEM_RESERVE / MEM_COMMIT distinction collapses — we
-// allocate from the kernel heap (SharpOSHost_HeapAlloc routes to GcHeap)
-// regardless. Sizes are typically loader-heap-sized (64KB-256KB) post W^X
-// disable, not the 2TB RangeSectionMap reservations the double-mapping path
-// would request.
+// SharpOS unikernel: no W^X enforcement, no demand-paging, single AS.
+// MEM_RESERVE and MEM_COMMIT are distinct: a fresh non-exec request takes
+// VA from the SharpOS VM manager (SharpOSHost_VMReserve, no backing) and is
+// backed only on commit (SharpOSHost_VMCommit); a fresh exec request comes
+// from SharpOSHost_AllocExecutable, already backed. Nothing here goes
+// through GcHeap. Exec sizes are loader-heap-sized (64KB-256KB) with W^X
+// disabled, not the 2TB RangeSectionMap reservations the double-mapping
+// path would request.
 //
 // Note: ExecutableAllocator::Reserve passes size that's Granularity-aligned
 // (64KB on Windows). VirtualAlloc semantics return base of reservation;
-// further commit calls on subranges expect same base or interior — we
-// return what GcHeap gave us and trust subsequent commits are interior
-// (no-op since memory already physical-backed).
+// further commit calls on subranges pass an address inside it and take the
+// lpAddress != NULL path below.
+//
+// VirtualFree: MEM_DECOMMIT unmaps the range and frees its frames;
+// MEM_RELEASE goes to the same routine with the caller's size, which
+// Win32 requires to be 0 — so a release frees nothing, and released VA is
+// never reused.
 
 // Forward decls for SharpOS-host page allocator (impl в OS/src/PAL/SharpOSHost/Memory.cs)
 extern "C" __attribute__((weak)) void* SharpOSHost_AllocExecutable(uint64_t /*size*/) { return nullptr; }
@@ -3386,11 +3391,12 @@ extern "C" __attribute__((weak)) int   SharpOSHost_VMDecommit(void* /*addr*/, ui
 extern "C" __attribute__((weak)) int   SharpOSHost_VMRelease(void* /*addr*/, uint64_t /*size*/) { return 1; }
 
 // Win32 semantics we honour:
-//   lpAddress == NULL → allocate any address. exec=EfiLoaderCode pool with
-//     RWX patch; non-exec=GcHeap (RW, NX=1).
+//   lpAddress == NULL → allocate any address. exec=SharpOSHost_AllocExecutable
+//     (size + 64KB, result rounded up to 64KB); non-exec=SharpOSHost_VMReserve,
+//     plus SharpOSHost_VMCommit when MEM_COMMIT is set or no flag is.
 //   lpAddress != NULL → caller wants a SPECIFIC address (typically subrange
-//     inside an earlier MEM_RESERVE block). Don't allocate; just flip the
-//     page protection on the requested range. Returning a different address
+//     inside an earlier MEM_RESERVE block). Don't reserve anew; commit the
+//     requested range with SharpOSHost_VMCommit. Returning a different address
 //     breaks CoreCLR's reserve+commit pattern для code heap (it computes
 //     code addresses inside the reservation it received).
 extern "C" void* VirtualAlloc(void* lpAddress, size_t dwSize, uint32_t flAllocationType, uint32_t flProtect) {
@@ -3417,8 +3423,9 @@ extern "C" void* VirtualAlloc(void* lpAddress, size_t dwSize, uint32_t flAllocat
         SharpOSHost_DebugPrint(" pr=0x");   SharpOSHost_DebugPrintHex((uint64_t)flProtect);
         SharpOSHost_DebugPrint(rc ? " ok\n" : " FAIL\n");
     } else if (wantExec) {
-        // Fresh-anywhere exec allocation. EfiLoaderCode pool + RWX patch
-        // (JIT code heap — unchanged, works; VM-migration is S6).
+        // Fresh-anywhere exec allocation: SharpOSHost_AllocExecutable
+        // (EfiLoaderCode pages before ExitBootServices, identity-mapped RWX
+        // physical pages after). JIT code heap.
         void* execRaw = SharpOSHost_AllocExecutable((uint64_t)(dwSize + GRAN));
         if (execRaw) {
             uintptr_t alignedExec = ((uintptr_t)execRaw + (GRAN - 1)) & ~(uintptr_t)(GRAN - 1);

@@ -65,7 +65,7 @@ void RemoveThreadFromAsyncSafeMap(uint64_t, void*)
 // architecture. CoreCLR's libcmtd/ucrt malloc family is unresolved
 // (api-ms-win-crt-heap-l1-1-0.dll not loaded under UEFI). We replace
 // with thin forwarders to SharpOSHost C-ABI exports — host owns the
-// real kernel heap.
+// memory: NativeArena, a bump-only arena; HeapFree is a no-op.
 //
 // Real implementations live в OS/src/PAL/SharpOSHost/CrtHeapStubs.cs
 // (C# [RuntimeExport]). For kernel link they override fork-side
@@ -225,15 +225,15 @@ extern "C" void* PAL_LOADLoadPEFile(HANDLE hFile, size_t offset)
 
 extern "C" BOOL PAL_LOADUnloadPEFile(void* /*ptr*/)
 {
-    // No-op — GC reclaims the FileState и its buffer when handle is dropped.
+    // No-op — the FileState и its buffer live in NativeArena, which never frees.
     return TRUE;
 }
 
 extern "C" BOOL PAL_LOADMarkSectionAsNotNeeded(void* /*ptr*/)
 {
     // Hint that a PE section's pages are no longer needed (e.g. reloc table
-    // after relocations applied). No-op for us — memory stays committed
-    // until GC sweep.
+    // after relocations applied). No-op for us — the file buffer lives in
+    // NativeArena and stays committed for good.
     return TRUE;
 }
 
