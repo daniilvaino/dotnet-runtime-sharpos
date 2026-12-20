@@ -129,8 +129,8 @@ extern "C" __attribute__((weak)) int SharpOSHost_WldpIsDynamicCodePolicyEnabled(
 extern "C" __attribute__((weak)) int SharpOSHost_WldpCanExecuteFile(int* /*r*/) { return 0; }
 
 // File system policy (CreateDirectory / RemoveDirectory / SetEnvVar / FormatMessage / CONOUT$)
-extern "C" __attribute__((weak)) int SharpOSHost_CreateDirectory(void) { return 183; }
-extern "C" __attribute__((weak)) int SharpOSHost_RemoveDirectory(void) { return 2; }
+extern "C" __attribute__((weak)) int SharpOSHost_CreateDirectory(const wchar_t* /*path*/) { return 5; }
+extern "C" __attribute__((weak)) int SharpOSHost_RemoveDirectory(const wchar_t* /*path*/) { return 5; }
 extern "C" __attribute__((weak)) int SharpOSHost_SetEnvironmentVariable(void) { return 0; }
 extern "C" __attribute__((weak)) int SharpOSHost_FormatMessage(void) { return 1815; }
 extern "C" __attribute__((weak)) int SharpOSHost_ClassifyConsoleFileName(const unsigned char* /*name*/, int /*len*/) { return 0; }

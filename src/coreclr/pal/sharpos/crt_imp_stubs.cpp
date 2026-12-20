@@ -76,6 +76,20 @@ extern "C" __attribute__((weak)) int SharpOSHost_FileRead(void* /*h*/, void* /*b
 extern "C" __attribute__((weak)) uint32_t SharpOSHost_FileGetSize(void* /*h*/) { return 0xFFFFFFFFu; }
 extern "C" __attribute__((weak)) int64_t SharpOSHost_FileSetPosition(void* /*h*/, int64_t /*dist*/, uint32_t /*origin*/) { return -1; }
 extern "C" __attribute__((weak)) void SharpOSHost_FileClose(void* /*h*/) {}
+// step258: writing files — OS/src/PAL/SharpOSHost/HostedFiles.cs. Each
+// returns a Win32 error code (0 = success); FileCreate returns the handle and
+// the code through *err.
+extern "C" __attribute__((weak)) void* SharpOSHost_FileCreate(const wchar_t* /*path*/, uint32_t /*access*/, uint32_t /*disposition*/, int32_t* err) { if (err) *err = 5; return nullptr; }
+extern "C" __attribute__((weak)) int32_t SharpOSHost_WriteFile(uint64_t /*h*/, const uint8_t* /*buf*/, uint32_t /*n*/, uint32_t* written, int64_t /*offset*/) { if (written) *written = 0; return 6; }
+extern "C" __attribute__((weak)) int32_t SharpOSHost_FileSeekForRead(void* /*h*/, int64_t /*offset*/) { return 87; }
+extern "C" __attribute__((weak)) int32_t SharpOSHost_FileSetLength(uint64_t /*h*/, int64_t /*length*/) { return 5; }
+extern "C" __attribute__((weak)) int32_t SharpOSHost_FileSetInformation(uint64_t /*h*/, int32_t /*cls*/, const void* /*info*/, uint32_t /*size*/) { return 50; }
+extern "C" __attribute__((weak)) int32_t SharpOSHost_DeleteFile(const wchar_t* /*path*/) { return 5; }
+extern "C" __attribute__((weak)) int32_t SharpOSHost_MoveFile(const wchar_t* /*from*/, const wchar_t* /*to*/, uint32_t /*flags*/) { return 5; }
+extern "C" __attribute__((weak)) int32_t SharpOSHost_CopyFile(const wchar_t* /*from*/, const wchar_t* /*to*/, uint32_t /*failIfExists*/) { return 5; }
+extern "C" __attribute__((weak)) uint64_t SharpOSHost_FileIdentity(void* /*h*/, uint32_t* serial) { if (serial) *serial = 0; return 0; }
+extern "C" __attribute__((weak)) uint64_t SharpOSHost_PathIdentity(const wchar_t* /*path*/) { return 0; }
+extern "C" __attribute__((weak)) uint32_t SharpOSHost_GetFileInfo(const wchar_t* /*path*/, uint64_t* /*size*/, int64_t* /*writeTime*/) { return 0xFFFFFFFFu; }
 
 // Phase E9.a — threading PAL bridge. Defined in OS/src/PAL/SharpOSHost/
 // ThreadStubs.cs (kernel-side). Weak fallbacks for the standalone
@@ -99,7 +113,8 @@ extern "C" __attribute__((weak)) int      SharpOSHost_GetVolumeInformation(uint3
 extern "C" __attribute__((weak)) int      SharpOSHost_EnumProcesses(uint32_t* /*p*/) { return 0; }
 extern "C" __attribute__((weak)) int      SharpOSHost_AmsiNotifyOperation(void) { return 0; }
 extern "C" __attribute__((weak)) uint32_t SharpOSHost_GetDriveType(int /*c*/) { return 3; }
-extern "C" __attribute__((weak)) uint32_t SharpOSHost_FindDirEntry(const uint8_t* /*p*/, uint32_t /*i*/, wchar_t* /*o*/, uint32_t /*c*/, uint32_t* /*a*/, uint32_t* /*s*/) { return 0; }
+extern "C" __attribute__((weak)) uint32_t SharpOSHost_FindDirEntry(const wchar_t* /*p*/, uint32_t /*i*/, wchar_t* /*o*/, uint32_t /*c*/, uint32_t* /*a*/, uint32_t* /*s*/, int64_t* /*t*/) { return 0; }
+extern "C" __attribute__((weak)) uint32_t SharpOSHost_FindFileEntry(const wchar_t* /*pattern*/, uint32_t* /*cursor*/, wchar_t* /*o*/, uint32_t /*c*/, uint32_t* /*a*/, uint32_t* /*s*/, int64_t* /*t*/) { return 0; }
 extern "C" __attribute__((weak)) uint32_t SharpOSHost_GetEnvVar(const uint8_t* /*n*/, int32_t /*nl*/, uint8_t* /*o*/, uint32_t /*c*/, uint32_t* outErr) { if (outErr) *outErr = 203; return 0; }
 extern "C" __attribute__((weak)) int      SharpOSHost_CloseHandle(uint64_t /*h*/) { return 1; }
 extern "C" __attribute__((weak)) void     SharpOSHost_Sleep(uint32_t /*ms*/) {}
@@ -247,7 +262,7 @@ CRT_STUB(DisconnectNamedPipe)
 // EnterCriticalSection — real impl below
 CRT_STUB(ExitProcess)
 // ExitThread — real impl below (no-op, can't actually terminate single-thread)
-CRT_STUB(FlushFileBuffers)
+// FlushFileBuffers — real impl below (step258: no-op success)
 // FlushInstructionCache — real impl below (no-op on coherent x86/x64 I-cache)
 // FlushProcessWriteBuffers — real impl below (no-op: single-core / no
 // background managed threads on bring-up; SMP would need an IPI barrier).
@@ -2368,18 +2383,13 @@ CRT_REAL(GetFullPathNameW);
 extern "C" int      SharpOSHost_ClassifyConsoleFileName(const uint8_t* utf8Name, int len);
 extern "C" uint64_t SharpOSHost_GetStdHandle(int nStdHandle);
 
-// Forward decls + DirHandle (CreateFileW backup-semantics → directory handle
-// for NtQueryDirectoryFile). The full kernel-side helpers live further down
-// in the file (sharpos_wpath_to_ascii @3773, SharpOSHost_GetFileAttributes
-// extern @3767); these forwards just allow CreateFileW to use them inline.
-extern "C" uint32_t SharpOSHost_GetFileAttributes(const uint8_t* utf8Path);
-static int sharpos_wpath_to_ascii(const wchar_t* w, uint8_t* out, int outCap);
-
+// DirHandle: CreateFileW with backup semantics → directory handle for
+// NtQueryDirectoryFile. The path stays wide; the kernel reads it as is.
 #define SHARPOS_DIR_HANDLE_MAGIC 0xD12C0DE5D1240E5DULL
 
 struct DirHandle {
     uint64_t magic;          // 0x00 — SHARPOS_DIR_HANDLE_MAGIC
-    uint8_t  dirAscii[260];  // 0x08 — directory path (NUL-terminated)
+    wchar_t  dirPath[262];   // 0x08 — directory path (NUL-terminated)
     uint32_t nextIndex;      // index for next entry
     uint32_t exhausted;      // 1 once kernel reported no-more
 };
@@ -2400,7 +2410,7 @@ extern "C" void* CreateFileW(const wchar_t* lpFileName,
                               uint32_t dwDesiredAccess,
                               uint32_t /*dwShareMode*/,
                               void* /*lpSecurityAttrs*/,
-                              uint32_t /*dwCreationDisposition*/,
+                              uint32_t dwCreationDisposition,
                               uint32_t dwFlagsAndAttributes,
                               void* /*hTemplateFile*/) {
     TRACE_REAL(CreateFileW);
@@ -2428,11 +2438,6 @@ extern "C" void* CreateFileW(const wchar_t* lpFileName,
             g_LastError = 0;
             return (void*)(uintptr_t)h;
         }
-    }
-    // Reject write/append/delete — read-only host FS access.
-    if (dwDesiredAccess & 0x40000000u /*GENERIC_WRITE*/) {
-        g_LastError = 5 /*ERROR_ACCESS_DENIED*/;
-        return HANDLE_INVALID;
     }
     // Local hex formatter — print a uint64 via DebugPrintForced one char at
     // a time. We intentionally don't use SharpOSHost_DebugPrintHex here:
@@ -2515,13 +2520,26 @@ extern "C" void* CreateFileW(const wchar_t* lpFileName,
     // and then walks it with NtQueryDirectoryFile. Only the explicit flag
     // triggers DirHandle alloc — avoiding the attribute-probe fallback that
     // false-positived on regular .dll file opens last time.
+    // step258: the flag opens what is there — a directory handle for a
+    // directory, an ordinary open for a file (File.SetLastWriteTime, Copy-Item
+    // comparing source and target), "not found" for nothing.
+    uint32_t backupAttr = 0;
     if (dwFlagsAndAttributes & 0x02000000u /*FILE_FLAG_BACKUP_SEMANTICS*/) {
+        backupAttr = SharpOSHost_GetFileInfo(lpFileName, nullptr, nullptr);
+        if (backupAttr == 0xFFFFFFFFu && (dwCreationDisposition == 3 /*OPEN_EXISTING*/
+                                       || dwCreationDisposition == 5 /*TRUNCATE_EXISTING*/)) {
+            g_LastError = 2;  // ERROR_FILE_NOT_FOUND
+            return HANDLE_INVALID;
+        }
+    }
+    if ((dwFlagsAndAttributes & 0x02000000u) && backupAttr != 0xFFFFFFFFu && (backupAttr & 0x10u)) {
         DirHandle* d = (DirHandle*)SharpOSHost_HeapAlloc(sizeof(DirHandle));
         if (d == nullptr) { g_LastError = 8; return HANDLE_INVALID; }
         for (int i = 0; i < (int)sizeof(DirHandle); i++) ((uint8_t*)d)[i] = 0;
         d->magic = SHARPOS_DIR_HANDLE_MAGIC;
-        int pn = sharpos_wpath_to_ascii(lpFileName, d->dirAscii, sizeof(d->dirAscii));
-        if (pn < 0) {
+        int pn = 0;
+        while (lpFileName[pn] != 0 && pn < 261) { d->dirPath[pn] = lpFileName[pn]; pn++; }
+        if (lpFileName[pn] != 0) {
             SharpOSHost_HeapFree(d);
             g_LastError = 87;
             return HANDLE_INVALID;
@@ -2529,13 +2547,12 @@ extern "C" void* CreateFileW(const wchar_t* lpFileName,
         g_LastError = 0;
         return (void*)d;
     }
-    void* h = SharpOSHost_FileOpen(lpFileName);
-    if (!h) {
-        g_LastError = 2 /*ERROR_FILE_NOT_FOUND*/;
-        return HANDLE_INVALID;
-    }
-    g_LastError = 0;
-    return h;
+    // step258: reading and writing both decided kernel-side (HostedFiles):
+    // a read is the whole-file buffer as before, a write a FAT file.
+    int32_t err = 0;
+    void* h = SharpOSHost_FileCreate(lpFileName, dwDesiredAccess, dwCreationDisposition, &err);
+    g_LastError = (uint32_t)err;
+    return h ? h : HANDLE_INVALID;
 }
 CRT_REAL(CreateFileW);
 
@@ -2560,13 +2577,30 @@ extern "C" void* CreateNamedPipeA(const char* /*lpName*/,
 }
 CRT_REAL(CreateNamedPipeA);
 
+// OVERLAPPED.Offset/OffsetHigh (+0x10/+0x14): where .NET's FileStream reads
+// and writes a seekable file (RandomAccess), -1 without one.
+static int64_t sharpos_overlapped_offset(const void* lpOverlapped) {
+    if (lpOverlapped == nullptr) return -1;
+    const uint8_t* o = (const uint8_t*)lpOverlapped;
+    return (int64_t)((uint64_t)*(const uint32_t*)(o + 0x10) | ((uint64_t)*(const uint32_t*)(o + 0x14) << 32));
+}
+
 extern "C" int ReadFile(void* hFile, void* lpBuffer, uint32_t nNumberOfBytesToRead,
-                        uint32_t* lpNumberOfBytesRead, void* /*lpOverlapped*/) {
+                        uint32_t* lpNumberOfBytesRead, void* lpOverlapped) {
     TRACE_REAL(ReadFile);
     if (hFile == HANDLE_INVALID || hFile == nullptr) {
         g_LastError = 6 /*ERROR_INVALID_HANDLE*/;
         if (lpNumberOfBytesRead) *lpNumberOfBytesRead = 0;
         return 0;
+    }
+    int64_t offset = sharpos_overlapped_offset(lpOverlapped);
+    if (offset >= 0) {
+        int32_t seekErr = SharpOSHost_FileSeekForRead(hFile, offset);
+        if (seekErr != 0) {
+            g_LastError = (uint32_t)seekErr;
+            if (lpNumberOfBytesRead) *lpNumberOfBytesRead = 0;
+            return 0;
+        }
     }
     int rc = SharpOSHost_FileRead(hFile, lpBuffer, nNumberOfBytesToRead, lpNumberOfBytesRead);
     g_LastError = (rc == 0) ? 1117 /*ERROR_IO_DEVICE*/ : 0;
@@ -2660,6 +2694,39 @@ extern "C" int GetFileInformationByHandleEx(void* hFile,
     return 0;
 }
 CRT_REAL(GetFileInformationByHandleEx);
+
+// GetFileInformationByHandle -- Copy-Item compares source and target by it
+// (volume serial + file index; the kernel derives the index from the path).
+// BY_HANDLE_FILE_INFORMATION (0x34): attributes, 3 FILETIMEs, volume serial
+// (+0x1C), size high/low (+0x20/+0x24), links (+0x28), file index high/low
+// (+0x2C/+0x30).
+extern "C" int GetFileInformationByHandle(void* hFile, void* lpFileInformation) {
+    TRACE_REAL(GetFileInformationByHandle);
+    if (lpFileInformation == nullptr) { g_LastError = 87; return 0; }
+    if (hFile == nullptr || hFile == (void*)(intptr_t)-1) { g_LastError = 6; return 0; }
+    bool isDir = sharpos_is_dir_handle(hFile);
+    uint32_t fileSize = 0;
+    uint32_t serial = 0;
+    uint64_t index;
+    if (isDir) {
+        index = SharpOSHost_PathIdentity(((DirHandle*)hFile)->dirPath);
+        SharpOSHost_FileIdentity(nullptr, &serial);
+    } else {
+        fileSize = SharpOSHost_FileGetSize(hFile);
+        index = SharpOSHost_FileIdentity(hFile, &serial);
+    }
+    uint8_t* p = (uint8_t*)lpFileInformation;
+    for (int i = 0; i < 0x34; i++) p[i] = 0;
+    *(uint32_t*)(p + 0x00) = isDir ? 0x10u : 0x80u;
+    *(uint32_t*)(p + 0x1C) = serial;
+    *(uint32_t*)(p + 0x24) = fileSize;
+    *(uint32_t*)(p + 0x28) = 1;
+    *(uint32_t*)(p + 0x2C) = (uint32_t)(index >> 32);
+    *(uint32_t*)(p + 0x30) = (uint32_t)index;
+    g_LastError = 0;
+    return 1;
+}
+CRT_REAL(GetFileInformationByHandle);
 
 // FillConsoleOutputCharacterW / FillConsoleOutputCharacterA / FillConsoleOutputAttribute:
 // Clear-Host (and other PS UX paths) draw spaces over the buffer to clear it.
@@ -2921,8 +2988,9 @@ extern "C" int32_t NtQueryDirectoryFile(
         wchar_t nameBuf[260];
         uint32_t attrs = 0;
         uint32_t fileSize = 0;
-        uint32_t nameLen = SharpOSHost_FindDirEntry(d->dirAscii, d->nextIndex,
-                                                     nameBuf, 260, &attrs, &fileSize);
+        int64_t writeTime = 0;
+        uint32_t nameLen = SharpOSHost_FindDirEntry(d->dirPath, d->nextIndex,
+                                                     nameBuf, 260, &attrs, &fileSize, &writeTime);
         if (nameLen == 0) { d->exhausted = 1; break; }
 
         uint32_t nameBytes = nameLen * 2;
@@ -2939,6 +3007,10 @@ extern "C" int32_t NtQueryDirectoryFile(
         for (int i = 0; i < (int)entrySize; i++) p[i] = 0;
         *(uint32_t*)(p + 0x00) = entrySize;            // NextEntryOffset (fixed up later if last)
         *(uint32_t*)(p + 0x04) = d->nextIndex;         // FileIndex
+        *(int64_t*)(p + 0x08) = writeTime;             // CreationTime   (FAT keeps one
+        *(int64_t*)(p + 0x10) = writeTime;             // LastAccessTime  time worth
+        *(int64_t*)(p + 0x18) = writeTime;             // LastWriteTime   giving, step258)
+        *(int64_t*)(p + 0x20) = writeTime;             // ChangeTime
         *(uint64_t*)(p + 0x28) = fileSize;             // EndOfFile (logical size)
         *(uint64_t*)(p + 0x30) = fileSize;             // AllocationSize
         *(uint32_t*)(p + 0x38) = attrs;                // FileAttributes
@@ -3832,17 +3904,36 @@ extern "C" uint32_t GetDynamicTimeZoneInformation(void* lpDynamicTimeZoneInforma
 }
 CRT_REAL(GetDynamicTimeZoneInformation);
 
-// DeleteFileW -- File.Delete. We have no writable FS yet; report
-// ERROR_FILE_NOT_FOUND so BCL throws FileNotFoundException... which
-// the probe catches as FAIL. The cleaner win comes when writable FS
-// lands. For now, returning FALSE without trapping at least lets
-// other File.* probes proceed (no chained SEH cascade).
-extern "C" int DeleteFileW(const wchar_t* /*lpFileName*/) {
+// DeleteFileW / MoveFileExW -- File.Delete, File.Move, Remove-Item,
+// Move-Item (step258). Kernel-side: HostedFiles.
+extern "C" int DeleteFileW(const wchar_t* lpFileName) {
     TRACE_REAL(DeleteFileW);
-    g_LastError = k_ERROR_FILE_NOT_FOUND;
-    return 0;
+    int32_t err = SharpOSHost_DeleteFile(lpFileName);
+    g_LastError = (uint32_t)err;
+    return err == 0 ? 1 : 0;
 }
 CRT_REAL(DeleteFileW);
+
+extern "C" int MoveFileExW(const wchar_t* lpExistingFileName, const wchar_t* lpNewFileName,
+                           uint32_t dwFlags) {
+    TRACE_REAL(MoveFileExW);
+    int32_t err = SharpOSHost_MoveFile(lpExistingFileName, lpNewFileName, dwFlags);
+    g_LastError = (uint32_t)err;
+    return err == 0 ? 1 : 0;
+}
+CRT_REAL(MoveFileExW);
+
+// CopyFileExW -- File.Copy, Copy-Item. No progress callback, no cancel;
+// COPY_FILE_FAIL_IF_EXISTS (0x1) is the one flag that changes the outcome.
+extern "C" int CopyFileExW(const wchar_t* lpExistingFileName, const wchar_t* lpNewFileName,
+                           void* /*lpProgressRoutine*/, void* /*lpData*/, int* /*pbCancel*/,
+                           uint32_t dwCopyFlags) {
+    TRACE_REAL(CopyFileExW);
+    int32_t err = SharpOSHost_CopyFile(lpExistingFileName, lpNewFileName, dwCopyFlags & 0x1u);
+    g_LastError = (uint32_t)err;
+    return err == 0 ? 1 : 0;
+}
+CRT_REAL(CopyFileExW);
 
 // BCrypt advanced surface -- RandomNumberGenerator.Fill +
 // SHA256.HashData go via BCryptOpenAlgorithmProvider("RNG"/"SHA256")
@@ -4089,26 +4180,9 @@ extern "C" int32_t BCryptGetProperty(void* /*hObject*/, const wchar_t* pszProper
 }
 CRT_REAL(BCryptGetProperty);
 
-// SharpOSHost_GetFileAttributes (kernel-side) is the policy point:
-// "which paths exist on SharpOS, and what are their Win32 attrs". PAL
-// just marshals the wide path to UTF-8 (ASCII zero-narrow) and forwards.
-extern "C" uint32_t SharpOSHost_GetFileAttributes(const uint8_t* utf8Path);
-
-// Convert a Win32 wide path to a UTF-8/ASCII stack buffer. Returns the
-// byte length (excl NUL), or -1 if the wide chars include non-ASCII
-// (kernel paths are ASCII so this is a clean reject). Buffer must hold
-// at least 260 bytes (Win32 MAX_PATH).
-static int sharpos_wpath_to_ascii(const wchar_t* w, uint8_t* out, int outCap) {
-    if (w == nullptr || out == nullptr || outCap < 2) return -1;
-    int i = 0;
-    for (;;) {
-        wchar_t c = w[i];
-        if (c == 0) { out[i] = 0; return i; }
-        if (c > 0x7F || i + 1 >= outCap) return -1;
-        out[i] = (uint8_t)c;
-        i++;
-    }
-}
+// SharpOSHost_GetFileInfo (kernel-side) is the policy point: "which paths
+// exist on SharpOS, and what are their Win32 attrs". The PAL passes the
+// wide path as given.
 
 // Probe helpers — print wide path char-by-char + hex value via DebugPrintForced.
 static void probe_print_wpath(const wchar_t* w) {
@@ -4136,16 +4210,7 @@ extern "C" uint32_t GetFileAttributesW(const wchar_t* lpFileName) {
         g_LastError = 87;
         return 0xFFFFFFFFu;
     }
-    uint8_t path[260];
-    int n = sharpos_wpath_to_ascii(lpFileName, path, sizeof(path));
-    if (n < 0) {
-        SharpOSHost_DebugPrintForced("[probe-fs] GetFileAttributesW path=\"");
-        probe_print_wpath(lpFileName);
-        SharpOSHost_DebugPrintForced("\" → non-ASCII path → INVALID\n");
-        g_LastError = k_ERROR_FILE_NOT_FOUND;
-        return 0xFFFFFFFFu;
-    }
-    uint32_t attr = SharpOSHost_GetFileAttributes(path);
+    uint32_t attr = SharpOSHost_GetFileInfo(lpFileName, nullptr, nullptr);
     SharpOSHost_DebugPrintForced("[probe-fs] GetFileAttributesW path=\"");
     probe_print_wpath(lpFileName);
     SharpOSHost_DebugPrintForced("\" → attr=");
@@ -4160,12 +4225,10 @@ extern "C" uint32_t GetFileAttributesW(const wchar_t* lpFileName) {
 }
 CRT_REAL(GetFileAttributesW);
 
-// FindFirstFileW / FindFirstFileExW / FindNextFileW / FindClose --
-// minimal stubs returning "directory empty". For Directory.EnumerateFiles
-// to pass: GetFileAttributesW must confirm dir, then FindFirstFileW
-// returns INVALID_HANDLE_VALUE with ERROR_FILE_NOT_FOUND, the BCL
-// interprets that as "no matches" and yields empty enumeration -- the
-// probe passes since it only iterates, not inspects results.
+// FindFirstFileW / FindFirstFileExW / FindNextFileW / FindClose -- the
+// search handle keeps the pattern and a cursor; the kernel matches the
+// pattern (SharpOSHost_FindFileEntry: a bare name is the entry itself,
+// '*' and '?' filter the directory).
 static void* k_INVALID_HANDLE_VALUE = (void*)(intptr_t)-1;
 
 // DirHandle struct + magic + is_dir_handle helper live above CreateFileW
@@ -4184,48 +4247,24 @@ static void* k_INVALID_HANDLE_VALUE = (void*)(intptr_t)-1;
 //   0x234 WCHAR    cAlternateFileName[14]
 //   0x250 end
 struct DirIterState {
-    uint8_t  dirAscii[260];  // directory path (UTF-8 / ASCII, NUL-terminated)
-    uint32_t nextIndex;      // index for the NEXT FindNext call
+    wchar_t  pattern[262];   // search pattern as given (NUL-terminated)
+    uint32_t cursor;         // kernel's position, moved past each entry
     uint32_t exhausted;      // 1 once the kernel said "no more"
 };
 
-// Take a search pattern like "C:\foo\bar\*" and split into directory path
-// "C:\foo\bar" (stored ASCII into dst). Returns dir length or -1 on failure.
-static int sharpos_split_pattern_dir(const wchar_t* pattern, uint8_t* dst, int dstCap) {
-    if (pattern == nullptr || dst == nullptr) return -1;
-    // Find last separator.
-    int lastSep = -1;
-    int len = 0;
-    for (; pattern[len] != 0 && len < 1024; len++) {
-        if (pattern[len] == L'\\' || pattern[len] == L'/') lastSep = len;
-    }
-    int dirLen;
-    if (lastSep < 0) {
-        // No separator — treat whole thing as dir name (rare).
-        dirLen = len;
-    } else if (lastSep == 0) {
-        // Pattern was "\X" — dir is just "\".
-        dst[0] = '\\'; dst[1] = 0; return 1;
-    } else {
-        dirLen = lastSep;
-    }
-    if (dirLen >= dstCap) return -1;
-    for (int i = 0; i < dirLen; i++) {
-        wchar_t c = pattern[i];
-        if (c > 0x7F) return -1;  // non-ASCII path — bail
-        dst[i] = (uint8_t)c;
-    }
-    dst[dirLen] = 0;
-    return dirLen;
-}
-
-// Populate WIN32_FIND_DATAW from a single entry name + attributes.
+// Populate WIN32_FIND_DATAW from a single entry: name, attributes, size,
+// last write time (step258: also creation and access — FAT keeps one).
 static void sharpos_fill_find_data(void* lpFindFileData, uint32_t attrs,
-                                    const wchar_t* name, int nameLen) {
+                                    const wchar_t* name, int nameLen,
+                                    uint32_t fileSize, int64_t writeTime) {
     if (lpFindFileData == nullptr) return;
     uint8_t* p = (uint8_t*)lpFindFileData;
     for (int i = 0; i < 0x250; i++) p[i] = 0;
     *(uint32_t*)(p + 0x000) = attrs;
+    *(int64_t*)(p + 0x004) = writeTime;
+    *(int64_t*)(p + 0x00C) = writeTime;
+    *(int64_t*)(p + 0x014) = writeTime;
+    *(uint32_t*)(p + 0x020) = fileSize;
     wchar_t* cName = (wchar_t*)(p + 0x02C);
     int copy = nameLen;
     if (copy > 259) copy = 259;
@@ -4239,11 +4278,11 @@ static bool sharpos_iter_step(DirIterState* st, void* lpFindFileData) {
     wchar_t nameBuf[260];
     uint32_t attrs = 0;
     uint32_t fileSize = 0;
-    uint32_t nameLen = SharpOSHost_FindDirEntry(st->dirAscii, st->nextIndex,
-                                                 nameBuf, 260, &attrs, &fileSize);
-    st->nextIndex++;
+    int64_t writeTime = 0;
+    uint32_t nameLen = SharpOSHost_FindFileEntry(st->pattern, &st->cursor,
+                                                  nameBuf, 260, &attrs, &fileSize, &writeTime);
     if (nameLen == 0) { st->exhausted = 1; return false; }
-    sharpos_fill_find_data(lpFindFileData, attrs, nameBuf, (int)nameLen);
+    sharpos_fill_find_data(lpFindFileData, attrs, nameBuf, (int)nameLen, fileSize, writeTime);
     return true;
 }
 
@@ -4255,12 +4294,13 @@ extern "C" void* FindFirstFileW(const wchar_t* lpFileName, void* lpFindFileData)
         return k_INVALID_HANDLE_VALUE;
     }
     for (int i = 0; i < (int)sizeof(DirIterState); i++) ((uint8_t*)st)[i] = 0;
-    if (sharpos_split_pattern_dir(lpFileName, st->dirAscii, sizeof(st->dirAscii)) < 0) {
+    int n = 0;
+    while (lpFileName != nullptr && lpFileName[n] != 0 && n < 261) { st->pattern[n] = lpFileName[n]; n++; }
+    if (n == 0 || (lpFileName[n] != 0)) {
         SharpOSHost_HeapFree(st);
-        g_LastError = k_ERROR_FILE_NOT_FOUND;
+        g_LastError = n == 0 ? k_ERROR_FILE_NOT_FOUND : 206;  // ERROR_FILENAME_EXCED_RANGE
         return k_INVALID_HANDLE_VALUE;
     }
-    st->nextIndex = 0;
     if (!sharpos_iter_step(st, lpFindFileData)) {
         SharpOSHost_HeapFree(st);
         g_LastError = k_ERROR_FILE_NOT_FOUND;
@@ -4307,34 +4347,34 @@ CRT_REAL(FindClose);
 
 // GetFileAttributesExW -- Ex variant with full WIN32_FILE_ATTRIBUTE_DATA
 // (36 bytes: dwFileAttributes + 3 FILETIMEs + size hi/lo). PAL marshals
-// the path, kernel returns attrs, PAL zero-fills the rest. Times stay
-// zero (SharpOS RTC integration is per-RTC-tick; sub-second timestamps
-// in directory metadata are out of scope until FS write lands).
+// the path; attributes, size and the last write time come from the kernel
+// (SharpOSHost_GetFileInfo, step258).
 extern "C" int GetFileAttributesExW(const wchar_t* lpFileName, int /*fInfoLevelId*/, void* lpFileInformation) {
     TRACE_REAL(GetFileAttributesExW);
     if (lpFileName == nullptr || lpFileInformation == nullptr) {
         g_LastError = 87;
         return 0;
     }
-    uint8_t path[260];
-    int n = sharpos_wpath_to_ascii(lpFileName, path, sizeof(path));
-    if (n < 0) {
-        SharpOSHost_DebugPrintForced("[probe-fs] GetFileAttributesExW path=\"");
-        probe_print_wpath(lpFileName);
-        SharpOSHost_DebugPrintForced("\" → non-ASCII → 0\n");
-        g_LastError = k_ERROR_FILE_NOT_FOUND;
-        return 0;
-    }
-    uint32_t attr = SharpOSHost_GetFileAttributes(path);
+    uint64_t size = 0;
+    int64_t writeTime = 0;
+    uint32_t attr = SharpOSHost_GetFileInfo(lpFileName, &size, &writeTime);
     SharpOSHost_DebugPrintForced("[probe-fs] GetFileAttributesExW path=\"");
     probe_print_wpath(lpFileName);
     SharpOSHost_DebugPrintForced("\" → attr=");
     probe_print_hex(attr);
     SharpOSHost_DebugPrintForced("\n");
     if (attr == 0xFFFFFFFFu) { g_LastError = k_ERROR_FILE_NOT_FOUND; return 0; }
+    // WIN32_FILE_ATTRIBUTE_DATA: attributes, creation/access/write FILETIMEs
+    // (+0x04/+0x0C/+0x14), size high/low (+0x1C/+0x20). FAT keeps one time
+    // worth giving (step258) — all three get it.
     uint8_t* p = (uint8_t*)lpFileInformation;
     for (int i = 0; i < 36; i++) p[i] = 0;
     *(uint32_t*)p = attr;
+    *(int64_t*)(p + 0x04) = writeTime;
+    *(int64_t*)(p + 0x0C) = writeTime;
+    *(int64_t*)(p + 0x14) = writeTime;
+    *(uint32_t*)(p + 0x1C) = (uint32_t)(size >> 32);
+    *(uint32_t*)(p + 0x20) = (uint32_t)size;
     g_LastError = 0;
     return 1;
 }
@@ -5254,31 +5294,27 @@ extern "C" void CoTaskMemFree(void* pv) {
 }
 CRT_REAL(CoTaskMemFree);
 
-// ─── step126.5: kernel32 directory ops — pretend "already exists" ──────
-// PowerShell tries to create module/cache/profile directories on startup.
-// We have a read-only FS — claim every target already exists, then any
-// subsequent file create attempts in those directories will fail with
-// ERROR_PATH_NOT_FOUND, which BCL surfaces as catchable IO exception.
-// BCL FileSystem.CreateDirectory's default `allowExisting=true` path
-// silently succeeds when ERROR_ALREADY_EXISTS is returned.
-
-// Kernel-side policy in OS/src/PAL/SharpOSHost/FileSystemPolicy.cs.
-extern "C" int SharpOSHost_CreateDirectory(void);
-extern "C" int SharpOSHost_RemoveDirectory(void);
+// ─── kernel32 directory ops ───────────────────────────────────────────
+// step126.5 answered "already exists" to every CreateDirectoryW and "not
+// found" to every RemoveDirectoryW on a then read-only FS; step258 makes them
+// real (FAT). Kernel-side: OS/src/PAL/SharpOSHost/HostedFiles.cs; the
+// SetEnvironmentVariable policy stays in FileSystemPolicy.cs.
+extern "C" int SharpOSHost_CreateDirectory(const wchar_t* path);
+extern "C" int SharpOSHost_RemoveDirectory(const wchar_t* path);
 extern "C" int SharpOSHost_SetEnvironmentVariable(void);
 
-extern "C" int CreateDirectoryW(const wchar_t* /*lpPathName*/,
+extern "C" int CreateDirectoryW(const wchar_t* lpPathName,
                                  void* /*lpSecurityAttributes*/) {
     TRACE_REAL(CreateDirectoryW);
-    int err = SharpOSHost_CreateDirectory();
+    int err = SharpOSHost_CreateDirectory(lpPathName);
     g_LastError = (uint32_t)err;
     return err == 0 ? 1 : 0;
 }
 CRT_REAL(CreateDirectoryW);
 
-extern "C" int RemoveDirectoryW(const wchar_t* /*lpPathName*/) {
+extern "C" int RemoveDirectoryW(const wchar_t* lpPathName) {
     TRACE_REAL(RemoveDirectoryW);
-    int err = SharpOSHost_RemoveDirectory();
+    int err = SharpOSHost_RemoveDirectory(lpPathName);
     g_LastError = (uint32_t)err;
     return err == 0 ? 1 : 0;
 }
@@ -5376,24 +5412,62 @@ extern "C" int WriteConsoleW(void* hConsole, const void* lpBuffer,
 }
 CRT_REAL(WriteConsoleW);
 
-// WriteFile is also used for file I/O. Route to console when the handle
-// matches one of our std sentinels (SharpOSHost_ConsoleWriteFile returns
-// 0 if not a console handle — then caller can fall back to the file
-// CreateFileW path. For now we only support std-handle WriteFile; the
-// file CreateFileW path doesn't go through WriteFile in our PEIMG flow.
+// WriteFile: a console handle or a file opened for writing (step258) —
+// the kernel tells them apart (HostedFiles.WriteFile).
 extern "C" int WriteFile(void* hHandle, const void* lpBuffer,
                           unsigned long nBytes, unsigned long* lpBytesWritten,
-                          void* /*lpOverlapped*/) {
+                          void* lpOverlapped) {
     TRACE_REAL(WriteFile);
     uint32_t written = 0;
-    int ok = SharpOSHost_ConsoleWriteFile((uint64_t)(uintptr_t)hHandle,
-                                          (const unsigned char*)lpBuffer,
-                                          (uint32_t)nBytes, &written);
+    int32_t err = SharpOSHost_WriteFile((uint64_t)(uintptr_t)hHandle,
+                                        (const uint8_t*)lpBuffer, (uint32_t)nBytes, &written,
+                                        sharpos_overlapped_offset(lpOverlapped));
     if (lpBytesWritten != nullptr) *lpBytesWritten = (unsigned long)written;
-    g_LastError = ok ? 0 : 6;
-    return ok;
+    g_LastError = (uint32_t)err;
+    return err == 0 ? 1 : 0;
 }
 CRT_REAL(WriteFile);
+
+// SetEndOfFile / SetFileInformationByHandle / FlushFileBuffers / GetFileSizeEx
+// (step258) — FileStream.SetLength, File.WriteAllText's preallocation hint,
+// FileStream.Flush(true), FileInfo.Length. Decisions in HostedFiles.
+extern "C" int SetEndOfFile(void* hFile) {
+    TRACE_REAL(SetEndOfFile);
+    int32_t err = SharpOSHost_FileSetLength((uint64_t)(uintptr_t)hFile, -1);
+    g_LastError = (uint32_t)err;
+    return err == 0 ? 1 : 0;
+}
+CRT_REAL(SetEndOfFile);
+
+extern "C" int SetFileInformationByHandle(void* hFile, int32_t FileInformationClass,
+                                          void* lpFileInformation, uint32_t dwBufferSize) {
+    TRACE_REAL(SetFileInformationByHandle);
+    int32_t err = SharpOSHost_FileSetInformation((uint64_t)(uintptr_t)hFile, FileInformationClass,
+                                                 lpFileInformation, dwBufferSize);
+    g_LastError = (uint32_t)err;
+    return err == 0 ? 1 : 0;
+}
+CRT_REAL(SetFileInformationByHandle);
+
+// Data reaches the disk at CloseHandle (Fat32.Close); a flush has nothing to add.
+extern "C" int FlushFileBuffers(void* /*hFile*/) {
+    TRACE_REAL(FlushFileBuffers);
+    g_LastError = 0;
+    return 1;
+}
+CRT_REAL(FlushFileBuffers);
+
+extern "C" int GetFileSizeEx(void* hFile, int64_t* lpFileSize) {
+    TRACE_REAL(GetFileSizeEx);
+    if (hFile == HANDLE_INVALID || hFile == nullptr || lpFileSize == nullptr) {
+        g_LastError = 6;
+        return 0;
+    }
+    *lpFileSize = (int64_t)SharpOSHost_FileGetSize(hFile);
+    g_LastError = 0;
+    return 1;
+}
+CRT_REAL(GetFileSizeEx);
 
 extern "C" int GetConsoleMode(void* hConsole, unsigned long* lpMode) {
     TRACE_REAL(GetConsoleMode);
@@ -6737,6 +6811,13 @@ extern "C" void* sharpos_resolve_kernel32(const char* n) {
     if (sharpos_streq(n,"SetFilePointer"))               return (void*)&SetFilePointer;
     if (sharpos_streq(n,"SetFilePointerEx"))             return (void*)&SetFilePointerEx;
     if (sharpos_streq(n,"GetFileInformationByHandleEx")) return (void*)&GetFileInformationByHandleEx;
+    if (sharpos_streq(n,"SetFileInformationByHandle"))   return (void*)&SetFileInformationByHandle;
+    if (sharpos_streq(n,"SetEndOfFile"))                 return (void*)&SetEndOfFile;
+    if (sharpos_streq(n,"FlushFileBuffers"))             return (void*)&FlushFileBuffers;
+    if (sharpos_streq(n,"GetFileSizeEx"))                return (void*)&GetFileSizeEx;
+    if (sharpos_streq(n,"MoveFileExW"))                  return (void*)&MoveFileExW;
+    if (sharpos_streq(n,"CopyFileExW"))                  return (void*)&CopyFileExW;
+    if (sharpos_streq(n,"GetFileInformationByHandle"))   return (void*)&GetFileInformationByHandle;
     if (sharpos_streq(n,"FillConsoleOutputCharacterW")) return (void*)&FillConsoleOutputCharacterW;
     if (sharpos_streq(n,"FillConsoleOutputCharacter"))  return (void*)&FillConsoleOutputCharacterW;
     if (sharpos_streq(n,"FillConsoleOutputCharacterA")) return (void*)&FillConsoleOutputCharacterA;
